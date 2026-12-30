@@ -3,10 +3,13 @@ from contextlib import asynccontextmanager
 from typing import Literal
 
 from aiortc import RTCSessionDescription
+from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
 from . import rtc
+
+load_dotenv()
 
 
 class Offer(BaseModel):

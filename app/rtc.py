@@ -1,12 +1,21 @@
 """WebRTC connections with callers. For now, each caller hears their own audio back."""
 
 import asyncio
+import json
 import logging
 from collections import deque
 
-from aiortc import RTCConfiguration, RTCPeerConnection, RTCSessionDescription
+from aiortc import (
+    RTCConfiguration,
+    RTCDataChannel,
+    RTCPeerConnection,
+    RTCSessionDescription,
+)
 from aiortc.mediastreams import MediaStreamTrack
 from av import AudioFrame, AudioResampler
+
+from .stt import Transcriber
+from .vad import SpeechDetector
 
 log = logging.getLogger("uvicorn.error")
 
@@ -16,6 +25,7 @@ SPEECH_CHUNK_SAMPLES = SPEECH_RATE // 50  # 20 ms
 
 # Keeping a reference here also stops Python from discarding a live connection.
 connections: set[RTCPeerConnection] = set()
+_transcribers: dict[RTCPeerConnection, Transcriber] = {}
 _closing: set[asyncio.Task[None]] = set()
 
 
@@ -28,14 +38,15 @@ class SpeechAudio(MediaStreamTrack):
 
     kind = "audio"
 
-    def __init__(self, source: MediaStreamTrack) -> None:
+    def __init__(self, source: MediaStreamTrack, transcriber: Transcriber) -> None:
         super().__init__()
         self._source = source
+        self._transcriber = transcriber
         self._resampler = AudioResampler(
             format="s16", layout="mono", rate=SPEECH_RATE, frame_size=SPEECH_CHUNK_SAMPLES
         )
         self._converted: deque[AudioFrame] = deque()
-        self._count = 0
+        self._detector = SpeechDetector()
 
     async def recv(self) -> AudioFrame:
         # The converter holds back a little audio, so one chunk in is not always one chunk out.
@@ -45,16 +56,15 @@ class SpeechAudio(MediaStreamTrack):
             self._converted.extend(self._resampler.resample(chunk))
 
         speech = self._converted.popleft()
-        self._count += 1
-        log.info(
-            "Voice chunk %d: %d bytes (%d samples, %d Hz, %d channel, %.0f ms)",
-            self._count,
-            speech.samples * speech.format.bytes,
-            speech.samples,
-            speech.sample_rate,
-            len(speech.layout.channels),
-            speech.samples / speech.sample_rate * 1000,
-        )
+        # The buffer behind a frame can be longer than its audio, so cut it to size.
+        pcm = bytes(speech.planes[0])[: speech.samples * speech.format.bytes]
+        self._transcriber.add(pcm)
+        for change in self._detector.add(pcm):
+            log.info("Speech %s", change)
+            if change == "started":
+                self._transcriber.start_turn()
+            else:
+                self._transcriber.end_turn()
         return speech
 
 
@@ -64,14 +74,28 @@ async def accept_offer(offer: RTCSessionDescription) -> RTCSessionDescription:
     pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
     connections.add(pc)
 
+    channels: list[RTCDataChannel] = []
+
+    @pc.on("datachannel")
+    def on_channel(channel: RTCDataChannel) -> None:
+        channels.append(channel)
+
+    def show_text(text: str) -> None:
+        for channel in channels:
+            if channel.readyState == "open":
+                channel.send(json.dumps({"type": "transcript", "text": text}))
+
     @pc.on("track")
     def on_track(track: MediaStreamTrack) -> None:
         if track.kind == "audio":
-            pc.addTrack(SpeechAudio(track))  # echo
+            transcriber = _transcribers[pc] = Transcriber(on_text=show_text)
+            pc.addTrack(SpeechAudio(track, transcriber))  # echo
 
     @pc.on("connectionstatechange")
     async def on_state_change() -> None:
         log.info("WebRTC connection %s", pc.connectionState)
+        if pc.connectionState == "connected" and pc in _transcribers:
+            _transcribers[pc].start()
         if pc.connectionState in ("failed", "closed"):
             await close(pc)
 
@@ -101,7 +125,10 @@ def _give_up_if_not_connected(pc: RTCPeerConnection) -> None:
 
 async def close(pc: RTCPeerConnection) -> None:
     connections.discard(pc)
+    transcriber = _transcribers.pop(pc, None)
     await pc.close()
+    if transcriber:
+        await transcriber.close()
 
 
 async def close_all() -> None:
