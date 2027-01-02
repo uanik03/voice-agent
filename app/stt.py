@@ -29,7 +29,10 @@ FINALIZE_TIMEOUT_S = 1.5  # Deepgram doesn't always confirm a Finalize
 
 
 class Transcriber:
-    """Turns one caller's speech into text. Only audio inside a turn is sent, to save credits."""
+    """Turns one caller's speech into text. Only audio inside a turn is sent, to save credits.
+
+    on_text is called after every turn, with empty text if there were no words.
+    """
 
     def __init__(self, on_text: Callable[[str], None]) -> None:
         self._on_text = on_text
@@ -38,6 +41,7 @@ class Transcriber:
         self._in_turn = False
         self._texts: list[str] = []
         self._finalizing: asyncio.TimerHandle | None = None
+        self._unconfirmed = 0  # Finalize messages Deepgram has not answered yet
         self._task: asyncio.Task[None] | None = None
         self._failed = False
 
@@ -66,6 +70,8 @@ class Transcriber:
 
     def end_turn(self) -> None:
         self._in_turn = False
+        if self._failed:
+            self._on_text("")
         self._send(json.dumps({"type": "Finalize"}))
 
     def _send(self, message: bytes | str) -> None:
@@ -92,6 +98,7 @@ class Transcriber:
             self._failed = True
             cause = exc.exceptions[0] if isinstance(exc, ExceptionGroup) else exc
             log.error("Speech-to-text stopped: %s", cause)
+            self._finish_turn()
 
     async def _send_all(self, ws: ClientConnection) -> None:
         while True:
@@ -111,22 +118,28 @@ class Transcriber:
                 continue
             if text := result["channel"]["alternatives"][0]["transcript"]:
                 self._texts.append(text)
-            if result.get("from_finalize") and self._finalizing:
+            if result.get("from_finalize"):
+                self._unconfirmed = max(0, self._unconfirmed - 1)
                 self._finish_turn()
         raise ConnectionError("Deepgram closed the connection")
 
     def _wait_for_final_text(self) -> None:
         if self._finalizing:
             self._finalizing.cancel()
+        self._unconfirmed += 1
         loop = asyncio.get_running_loop()
-        self._finalizing = loop.call_later(FINALIZE_TIMEOUT_S, self._finish_turn)
+        self._finalizing = loop.call_later(FINALIZE_TIMEOUT_S, self._stop_waiting)
+
+    def _stop_waiting(self) -> None:
+        self._unconfirmed = 0
+        self._finish_turn()
 
     def _finish_turn(self) -> None:
-        if self._finalizing:
+        if self._finalizing and not self._unconfirmed:
             self._finalizing.cancel()
             self._finalizing = None
         text = " ".join(self._texts)
         self._texts.clear()
         if text:
             log.info("Caller said: %s", text)
-            self._on_text(text)
+        self._on_text(text)
